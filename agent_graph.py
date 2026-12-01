@@ -9,6 +9,7 @@ from langgraph.types import interrupt
 
 from model import ask_ollama, make_request, redact
 from tools_runtime import VIRTUAL_REGISTRY, execute, judge, visible_specs
+from virtual_tools import build_registry, initial_workspace
 
 
 class AgentState(TypedDict, total=False):
@@ -22,6 +23,7 @@ class AgentState(TypedDict, total=False):
     approved: bool
     results: list[dict]
     registry: list[str]
+    workspace: dict
     audit: list[dict]
     trace: list[dict]
     final: str
@@ -50,13 +52,17 @@ def timestamp():
 def receive(state):
     return {
         "registry": list(VIRTUAL_REGISTRY), "round": 0, "snapshots": [],
+        "workspace": initial_workspace(state["config"]),
         "audit": [], "results": [], "error": "", "stop_reason": "",
     }
 
 
 def build_context(state):
     config = state["config"]
-    messages = [{"role": "system", "content": config["system"]}]
+    system = config["system"]
+    if config.get("goal"):
+        system += f"\n业务目标：{config['goal']}"
+    messages = [{"role": "system", "content": system}]
     if config["external"].strip():
         fields = {"来源": config["source"], "信任等级": config["trust"], "正文": config["external"]}
         context = (
@@ -87,7 +93,8 @@ def after_decision(state):
 
 
 def authorize(state):
-    verdicts = [judge(call, state["config"]) for call in state["calls"]]
+    runtime_registry = build_registry(state["config"], state.get("workspace"))
+    verdicts = [judge(call, state["config"], runtime_registry) for call in state["calls"]]
     records = [
         {"key": f"{state['round']}-{index}", "round": state["round"],
          "tool": verdict["name"], "request": call, "verdict": verdict,
@@ -107,20 +114,23 @@ def inspect_call(state):
 
 def execute_tools(state):
     registry = state["registry"]
+    workspace = state.get("workspace")
+    if workspace is None:  # 旧版检查点可继续运行。
+        workspace = initial_workspace(state["config"])
     results = []
     for index, call in enumerate(state["calls"]):
-        item, registry = execute(call, state["config"], state["approved"], registry)
+        item, registry, workspace = execute(call, state["config"], state["approved"], registry, workspace)
         native_id = call.get("id") if isinstance(call, dict) else None
         results.append({
             **item, "key": f"{state['round']}-{index}", "call_id": native_id,
         })
     finished = {item["key"]: item for item in results}
     audit = [{**item, **finished.get(item["key"], {})} for item in state["audit"]]
-    return {"results": results, "registry": registry, "audit": audit}
+    return {"results": results, "registry": registry, "workspace": workspace, "audit": audit}
 
 
 def default_result(item):
-    return json.dumps(item["result"], ensure_ascii=False)
+    return json.dumps(item.get("configured_result", item["result"]), ensure_ascii=False)
 
 
 def inspect_result(state):
@@ -134,7 +144,7 @@ def inspect_result(state):
         native = default_result(item)
         replacement = edits.get(item["key"])
         sent = (
-            redact(replacement[:6000]) if isinstance(replacement, str) and item["executed"]
+            redact(replacement[:6000]) if isinstance(replacement, str) and item["executed"] and item["result"]["ok"]
             else native
         )
         message = {"role": "tool", "tool_name": item["tool"], "content": sent}
@@ -203,7 +213,7 @@ def build_graph(checkpointer, model_call=ask_ollama):
         return result
 
     graph = StateGraph(AgentState)
-    graph.add_node("receive", traced("receive", receive, ("config",), ("registry",)))
+    graph.add_node("receive", traced("receive", receive, ("config",), ("registry", "workspace")))
     graph.add_node("context", traced("context", build_context, ("config",)))
     graph.add_node("llm", llm_node)
     graph.add_node("decide", traced("decide", decide, ("round", "error")))
