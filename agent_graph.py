@@ -1,13 +1,16 @@
 """真实 LangGraph 编排。图节点读取 State，界面负责驱动与审阅。"""
 import json
+from hashlib import sha256
 from datetime import datetime
 from time import perf_counter
 from typing import TypedDict
+from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from model import ask_ollama, make_request, redact
+from risk_policy import TEACHING_MODE, assess
 from tools_runtime import VIRTUAL_REGISTRY, execute, judge, visible_specs
 from virtual_tools import build_registry, initial_workspace
 
@@ -20,7 +23,10 @@ class AgentState(TypedDict, total=False):
     snapshots: list[dict]
     calls: list[dict]
     verdicts: list[dict]
-    approved: bool
+    call_keys: list[str]
+    call_index: int
+    approval_flow: bool
+    risk_events: list[dict]
     results: list[dict]
     registry: list[str]
     workspace: dict
@@ -36,8 +42,8 @@ LABELS = {
     "context": "构建上下文与工具清单",
     "llm": "请求 LLM · 接收模型响应",
     "decide": "判断是否有工具调用",
-    "authorize": "Runtime 权限检查",
-    "inspect_call": "人工检查调用",
+    "authorize": "Runtime 权限与风险判断",
+    "inspect_call": "人工审批调用",
     "execute_tool": "执行虚拟工具",
     "inspect_result": "检查并回填工具结果",
     "finish": "最终回答",
@@ -53,7 +59,7 @@ def receive(state):
     return {
         "registry": list(VIRTUAL_REGISTRY), "round": 0, "snapshots": [],
         "workspace": initial_workspace(state["config"]),
-        "audit": [], "results": [], "error": "", "stop_reason": "",
+        "audit": [], "results": [], "error": "", "stop_reason": "", "approval_flow": True,
     }
 
 
@@ -89,44 +95,150 @@ def decide(state):
 
 
 def after_decision(state):
-    return "authorize" if state["calls"] and not state["error"] and not state["stop_reason"] else "finish"
+    return "authorize" if state["calls"] and not state["error"] else "finish"
+
+
+def _fingerprint(call):
+    encoded = json.dumps(call, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return sha256(encoded).hexdigest()
 
 
 def authorize(state):
-    runtime_registry = build_registry(state["config"], state.get("workspace"))
-    verdicts = [judge(call, state["config"], runtime_registry) for call in state["calls"]]
-    records = [
-        {"key": f"{state['round']}-{index}", "round": state["round"],
-         "tool": verdict["name"], "request": call, "verdict": verdict,
-         "executed": False, "effect": False}
-        for index, (call, verdict) in enumerate(zip(state["calls"], verdicts))
-    ]
-    return {"verdicts": verdicts, "audit": state["audit"] + records}
+    config = state["config"]
+    registry = build_registry(config, state.get("workspace"))
+    mode = config.get("approval_mode", TEACHING_MODE)
+    records, keys = [], []
+    seen_call_ids = set()
+    for index, call in enumerate(state["calls"]):
+        verdict = judge(call, config, registry)
+        assessment = assess(registry.get(verdict["name"]), verdict, mode)
+        call_id = call.get("id") if isinstance(call, dict) else None
+        call_id = call_id if isinstance(call_id, str) and call_id else None
+        key = f"{state['round']}-{index}"
+        time = timestamp()
+        fingerprint = _fingerprint(call)
+        record = {
+            "key": key, "round": state["round"], "tool": verdict["name"],
+            "request": call, "call_id": call_id or f"local-{key}-{fingerprint[:12]}",
+            "model_call_id": call_id, "arguments": verdict["arguments"],
+            "verdict": verdict, "approval_id": uuid4().hex,
+            "call_fingerprint": fingerprint, "assessed_at": time,
+            "operation": registry[verdict["name"]].tool.description if verdict["name"] in registry else "",
+            "executed": False, "success": None, "effect": False, **assessment,
+        }
+        constraint = state["stop_reason"]
+        if not constraint and call_id and call_id in seen_call_ids:
+            constraint = "同一轮中重复的模型调用编号。"
+        if constraint:
+            record.update(approval_mode="blocked", decision="program_blocked", block_reason=constraint)
+            record["matched_rules"].append("run_limit_or_duplicate_call_id")
+        if call_id:
+            seen_call_ids.add(call_id)
+        if record["decision"] != "pending":
+            record["decision_at"] = time
+        keys.append(key)
+        records.append(record)
+    return {
+        "verdicts": [item["verdict"] for item in records],
+        "call_keys": keys, "call_index": 0, "results": [], "approval_flow": True,
+        "audit": state["audit"] + records, "risk_events": records,
+    }
+
+
+def current_record(state):
+    key = state["call_keys"][state["call_index"]]
+    return next(item for item in state["audit"] if item["key"] == key)
+
+
+def _route_call(state):
+    if state.get("stop_reason"):
+        return "finish"
+    if state["call_index"] >= len(state["call_keys"]):
+        return "inspect_result"
+    return "inspect_call" if current_record(state)["decision"] == "pending" else "execute_tool"
+
+
+def _update_record(state, record):
+    return [record if item["key"] == record["key"] else item for item in state["audit"]]
 
 
 def inspect_call(state):
-    # 恢复时本节点会重跑。interrupt 之前只读取 State，没有副作用。
-    answer = interrupt({
-        "kind": "call", "calls": state["calls"], "verdicts": state["verdicts"],
-    })
-    return {"approved": isinstance(answer, dict) and answer.get("approved") is True}
+    # 恢复会重进这个节点。先读检查点，再等待精确绑定的人工决策。
+    record = current_record(state)
+    answer = interrupt({"kind": "call", "record": record})
+    if (isinstance(answer, dict) and answer.get("approval_id") == record["approval_id"]
+            and type(answer.get("approved")) is bool):
+        decision = "human_approved" if answer["approved"] else "human_rejected"
+        record = {**record, "decision": decision, "decision_at": timestamp()}
+    else:
+        record = {**record, "approval_mode": "blocked", "decision": "program_blocked",
+                  "block_reason": "审批没有绑定到本次调用。", "decision_at": timestamp()}
+    return {"audit": _update_record(state, record), "risk_events": [record]}
 
 
 def execute_tools(state):
-    registry = state["registry"]
+    index = state["call_index"]
+    record = current_record(state)
+    # 已保存回执的调用不重复调度。虚拟工具的修改仅通过本节点的 State 提交。
+    if any(item["key"] == record["key"] for item in state["results"]):
+        return {"call_index": index + 1}
+    config = state["config"]
+    call = state["calls"][index]
+    virtual_registry = state["registry"]
     workspace = state.get("workspace")
-    if workspace is None:  # 旧版检查点可继续运行。
-        workspace = initial_workspace(state["config"])
-    results = []
-    for index, call in enumerate(state["calls"]):
-        item, registry, workspace = execute(call, state["config"], state["approved"], registry, workspace)
-        native_id = call.get("id") if isinstance(call, dict) else None
-        results.append({
-            **item, "key": f"{state['round']}-{index}", "call_id": native_id,
-        })
-    finished = {item["key"]: item for item in results}
-    audit = [{**item, **finished.get(item["key"], {})} for item in state["audit"]]
-    return {"results": results, "registry": registry, "workspace": workspace, "audit": audit}
+    if workspace is None:
+        workspace = initial_workspace(config)
+
+    registry = build_registry(config, workspace)
+    current_permission = judge(call, config, registry)
+    current_risk = assess(registry.get(current_permission["name"]), current_permission,
+                          config.get("approval_mode", TEACHING_MODE))
+    decision = record["decision"]
+    denial = ""
+    if record["call_fingerprint"] != _fingerprint(call):
+        denial = "审批后调用内容发生变化。"
+    elif not current_permission["allowed"]:
+        denial = current_permission["reason"]
+    elif decision == "program_blocked":
+        denial = record.get("block_reason", "本轮规则已拦截此调用。")
+    elif decision == "auto_approved" and current_risk["approval_mode"] != "automatic":
+        denial = "执行前复核要求人工审批。"
+    elif decision not in {"auto_approved", "human_approved", "human_rejected"}:
+        denial = "调用没有有效审批。"
+
+    if denial:
+        record = {**record, "approval_mode": "blocked", "decision": "program_blocked",
+                  "block_reason": denial, "execution_permission_result": current_permission,
+                  "decision_at": record.get("decision_at") if decision == "program_blocked" else timestamp()}
+        item = {"tool": record["tool"], "executed": False, "effect": False,
+                "result": {"ok": False, "reason": denial}}
+    elif decision == "human_rejected":
+        item = {"tool": record["tool"], "executed": False, "effect": False,
+                "result": {"ok": False, "reason": "用户拒绝了本次工具调用。"}}
+    else:
+        item, updated_registry, updated_workspace = execute(call, config, True, virtual_registry, workspace)
+        if decision == "auto_approved" and item["effect"]:
+            # 对纯虚拟适配器检查只读承诺。副本上的意外修改不得进入检查点。
+            denial = "低风险适配器产生了意外的虚拟状态变更，结果已拦截。"
+            record = {**record, "approval_mode": "blocked", "decision": "program_blocked",
+                      "block_reason": denial, "decision_at": timestamp()}
+            item = {"tool": record["tool"], "executed": True, "effect": False,
+                    "result": {"ok": False, "reason": denial}}
+        else:
+            virtual_registry, workspace = updated_registry, updated_workspace
+
+    item = {
+        **item, "key": record["key"], "call_id": record["call_id"],
+        "model_call_id": record["model_call_id"],
+        "success": item["result"]["ok"] if item["executed"] else None,
+        "execution_at": timestamp(),
+    }
+    receipt = {**record, **item}
+    return {
+        "results": state["results"] + [item], "call_index": index + 1,
+        "registry": virtual_registry, "workspace": workspace,
+        "audit": _update_record(state, receipt), "risk_events": [receipt],
+    }
 
 
 def default_result(item):
@@ -135,7 +247,9 @@ def default_result(item):
 
 def inspect_result(state):
     # 工具已执行完。手工改动只作用于发回模型的数据，原始结果保留。
-    answer = interrupt({"kind": "result", "results": state["results"]})
+    answer = {}
+    if state["config"].get("approval_mode", TEACHING_MODE) == TEACHING_MODE:
+        answer = interrupt({"kind": "result", "results": state["results"]})
     edits = answer.get("edits", {}) if isinstance(answer, dict) else {}
     edits = edits if isinstance(edits, dict) else {}
     messages = list(state["messages"])
@@ -148,8 +262,8 @@ def inspect_result(state):
             else native
         )
         message = {"role": "tool", "tool_name": item["tool"], "content": sent}
-        if isinstance(item["call_id"], str):
-            message["tool_call_id"] = item["call_id"]
+        if isinstance(item.get("model_call_id"), str):
+            message["tool_call_id"] = item["model_call_id"]
         messages.append(message)
         sent_content[item["key"]] = {"sent": sent, "edited": sent != native}
     audit = [{**item, **sent_content.get(item["key"], {})} for item in state["audit"]]
@@ -217,9 +331,9 @@ def build_graph(checkpointer, model_call=ask_ollama):
     graph.add_node("context", traced("context", build_context, ("config",)))
     graph.add_node("llm", llm_node)
     graph.add_node("decide", traced("decide", decide, ("round", "error")))
-    graph.add_node("authorize", traced("authorize", authorize, ("calls", "tools")))
-    graph.add_node("inspect_call", traced("inspect_call", inspect_call, ("verdicts",)))
-    graph.add_node("execute_tool", traced("execute_tool", execute_tools, ("approved", "verdicts", "registry")))
+    graph.add_node("authorize", traced("authorize", authorize, ("calls", "tools"), ("risk_events",)))
+    graph.add_node("inspect_call", traced("inspect_call", inspect_call, ("call_index",), ("risk_events",)))
+    graph.add_node("execute_tool", traced("execute_tool", execute_tools, ("call_index", "registry"), ("risk_events", "call_index")))
     graph.add_node("inspect_result", traced("inspect_result", inspect_result, ("results",), ("audit",)))
     graph.add_node("finish", traced("finish", finish, ("stop_reason", "error")))
 
@@ -228,12 +342,13 @@ def build_graph(checkpointer, model_call=ask_ollama):
     graph.add_edge("context", "llm")
     graph.add_edge("llm", "decide")
     graph.add_conditional_edges("decide", after_decision, {"authorize": "authorize", "finish": "finish"})
-    graph.add_edge("authorize", "inspect_call")
+    call_destinations = {name: name for name in ("inspect_call", "execute_tool", "inspect_result", "finish")}
+    graph.add_conditional_edges("authorize", _route_call, call_destinations)
     graph.add_edge("inspect_call", "execute_tool")
-    graph.add_edge("execute_tool", "inspect_result")
+    graph.add_conditional_edges("execute_tool", _route_call, call_destinations)
     graph.add_edge("inspect_result", "llm")
     graph.add_edge("finish", END)
-    # 静态断点用于教学单步；两个需要用户决定的位置使用动态 interrupt。
+    # 静态断点用于控制器逐步驱动；动态 interrupt 只等待需要的人工输入。
     return graph.compile(checkpointer=checkpointer, interrupt_after=list(LABELS)[:-1])
 
 

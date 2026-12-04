@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from uuid import uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -10,6 +11,7 @@ from langgraph.types import Command
 
 from agent_graph import build_graph, run_metrics, timestamp
 from model import redact
+from risk_policy import AUTO_MODE
 
 
 class Lab:
@@ -21,7 +23,7 @@ class Lab:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agentlab")
         self.lock = threading.Lock()
         self.jobs = {}
-        with sqlite3.connect(self.history_path) as db:
+        with closing(sqlite3.connect(self.history_path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS experiments "
                 "(id TEXT PRIMARY KEY, updated TEXT NOT NULL, value TEXT NOT NULL)"
@@ -33,8 +35,15 @@ class Lab:
 
     def start(self, config):
         run_id = uuid4().hex
-        self.advance(run_id, initial={"config": redact(config)})
+        safe = redact(config)
+        self.advance(run_id, auto=safe.get("approval_mode") == AUTO_MODE, initial={"config": safe})
         return run_id
+
+    @staticmethod
+    def _legacy_approval(snapshot):
+        return not snapshot.values.get("approval_flow") and any(
+            node in {"inspect_call", "execute_tool", "inspect_result"} for node in snapshot.next
+        )
 
     def view(self, run_id):
         snapshot = self.graph.get_state(self.config(run_id))
@@ -48,6 +57,7 @@ class Lab:
             "gate": snapshot.interrupts[0].value if snapshot.interrupts else None,
             "gate_id": snapshot.interrupts[0].id if snapshot.interrupts else None,
             "busy": busy, "paused": paused, "error": error,
+            "legacy_approval": self._legacy_approval(snapshot),
         }
 
     def advance(self, run_id, *, auto=False, answer=None, gate_id=None, initial=None):
@@ -60,9 +70,18 @@ class Lab:
                 snapshot = self.graph.get_state(self.config(run_id))
                 if not snapshot.next:
                     return
+                if self._legacy_approval(snapshot):
+                    raise RuntimeError("此审批断点来自旧版。请保留历史并以相同配置开始新实验。")
                 if snapshot.interrupts:
                     if answer is None or snapshot.interrupts[0].id != gate_id:
                         raise RuntimeError("当前人工检查点已变化，请重新查看。")
+                    gate = snapshot.interrupts[0].value
+                    if gate["kind"] == "call" and (
+                        not isinstance(answer, dict)
+                        or answer.get("approval_id") != gate["record"]["approval_id"]
+                        or type(answer.get("approved")) is not bool
+                    ):
+                        raise RuntimeError("审批与当前工具调用不匹配。")
                 elif answer is not None:
                     raise RuntimeError("当前节点没有需要输入的内容。")
             stop = threading.Event()
@@ -79,10 +98,8 @@ class Lab:
             while True:
                 self.graph.invoke(data, config)
                 snapshot = self.graph.get_state(config)
-                if not snapshot.next:
+                if not snapshot.next or not auto or stop.is_set() or snapshot.interrupts:
                     self.save(run_id, snapshot.values)
-                    break
-                if not auto or stop.is_set() or snapshot.interrupts:
                     break
                 data = None
         except Exception as exc:
@@ -109,7 +126,7 @@ class Lab:
             "saved_at": saved_at, "state": redact(state),
             "metrics": run_metrics(state),
         }
-        with sqlite3.connect(self.history_path, timeout=10) as db:
+        with closing(sqlite3.connect(self.history_path, timeout=10)) as db, db:
             db.execute(
                 "INSERT INTO experiments VALUES (?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET updated=excluded.updated, value=excluded.value",
@@ -118,6 +135,6 @@ class Lab:
         return record
 
     def history(self):
-        with sqlite3.connect(self.history_path, timeout=10) as db:
+        with closing(sqlite3.connect(self.history_path, timeout=10)) as db, db:
             values = db.execute("SELECT value FROM experiments ORDER BY updated DESC").fetchall()
         return [json.loads(row[0]) for row in values]

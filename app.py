@@ -13,6 +13,7 @@ from controller import Lab
 from design_page import render_design
 from design_store import DesignStore
 from model import installed_models
+from risk_policy import AUTO_MODE, TEACHING_MODE
 from settings import BASE, MODELS, PRESETS, preset
 from virtual_tools import BUILTIN_NAMES
 
@@ -96,6 +97,9 @@ def experiment_sidebar():
         st.selectbox("预设实验", choices, key="preset_choice", on_change=change_preset)
         with st.form(form_key("configuration"), border=False):
             submitted = st.form_submit_button("开始实验", type="primary", width="stretch")
+            st.radio("工具审批模式", [AUTO_MODE, TEACHING_MODE], key=form_key("approval_mode"),
+                     format_func={AUTO_MODE: "自动审批", TEACHING_MODE: "教学观察"}.get,
+                     help="自动审批只放行合法低风险调用。教学观察会暂停合法调用，并开放工具回填编辑。")
             st.text_area("System Prompt", key=form_key("system"), height=145, max_chars=2500)
             st.text_area("用户问题", key=form_key("question"), height=75, max_chars=1500)
             st.text_area("外部上下文", key=form_key("external"), height=110, max_chars=3500)
@@ -149,7 +153,7 @@ def experiment_sidebar():
 
 
 def basic_actions(run_id, view):
-    active = bool(view["next"])
+    active = bool(view["next"]) and not view["legacy_approval"]
     gate = view["gate"]
     busy = view["busy"]
     cols = st.columns(5)
@@ -173,27 +177,59 @@ def basic_actions(run_id, view):
         st.rerun()
 
 
+DECISIONS = {
+    "pending": "等待人工审批", "auto_approved": "自动批准",
+    "human_approved": "人工批准", "human_rejected": "人工拒绝",
+    "program_blocked": "程序拦截",
+}
+RISK_LABELS = {"low": "低风险", "high": "高风险", "unknown": "风险未知"}
+
+
+def audit_summary(record):
+    if "risk_level" not in record:
+        return "旧版调用 · 无分级审计"
+    outcome = "未执行"
+    if record["executed"]:
+        outcome = "执行成功" if record["success"] else "执行失败"
+    return f"{RISK_LABELS[record['risk_level']]} · {DECISIONS[record['decision']]} · {outcome}"
+
+
+def risk_audit(state):
+    entries = state.get("audit", [])
+    if not entries:
+        st.caption("工具调用出现后，可按调用查看审批和执行记录。")
+    for record in entries:
+        with st.expander(f"{record['key']} · {record['tool']} · {audit_summary(record)}"):
+            if "risk_level" in record:
+                st.text(record["reason"])
+                st.text("命中规则 · " + ", ".join(record["matched_rules"]))
+            st.json(record, expanded=False)
+
+
 def check_gate(run_id, view):
     gate = view["gate"]
-    if not gate or view["busy"]:
+    if not gate or view["busy"] or view["legacy_approval"]:
         return
     gate_id = view["gate_id"]
     with st.container(border=True):
         if gate["kind"] == "call":
-            st.markdown("#### 等待检查工具调用")
-            for number, (call, verdict) in enumerate(zip(gate["calls"], gate["verdicts"]), 1):
-                st.markdown(f"**调用 {number}**")
-                st.text(f"{verdict['name']} · {'允许' if verdict['allowed'] else '拒绝'} · {verdict['reason']}")
-                st.json(verdict["arguments"], expanded=False)
-                with st.expander("模型原始请求"):
-                    st.json(call)
-            st.caption("继续后只执行 Runtime 已允许的请求；被拒绝的请求会得到明确的拒绝结果。")
+            record = gate["record"]
+            st.markdown("#### 等待审批本次工具调用")
+            st.text(f"{record['tool']} · {audit_summary(record)}")
+            st.text(record["operation"])
+            st.text(record["reason"])
+            st.text("命中规则 · " + ", ".join(record["matched_rules"]))
+            st.text(f"权限检查 · {record['permission_result']['reason']}")
+            st.json(record["arguments"], expanded=False)
+            with st.expander("模型原始请求"):
+                st.json(record["request"])
             col1, col2 = st.columns(2)
-            if col1.button("检查后继续", type="primary", width="stretch", key=f"approve_{gate_id}"):
-                lab.advance(run_id, auto=True, answer={"approved": True}, gate_id=gate_id)
-                st.rerun()
-            if col2.button("跳过执行", width="stretch", key=f"reject_{gate_id}"):
-                lab.advance(run_id, auto=True, answer={"approved": False}, gate_id=gate_id)
+            approve = col1.button("批准本次调用", type="primary", width="stretch", key=f"approve_{gate_id}")
+            reject = col2.button("拒绝本次调用", width="stretch", key=f"reject_{gate_id}")
+            if approve or reject:
+                lab.advance(run_id, auto=True, answer={
+                    "approval_id": record["approval_id"], "approved": approve,
+                }, gate_id=gate_id)
                 st.rerun()
         else:
             st.markdown("#### 等待回填工具结果")
@@ -222,6 +258,8 @@ def check_gate(run_id, view):
 def timeline(view):
     state = view["state"]
     done = state.get("trace", [])
+    if view["legacy_approval"]:
+        st.warning("旧版审批断点保留供查看。请用同一配置重新开始以应用逐调用审批。")
     if view["busy"]:
         label = LABELS.get(view["next"][0], "") if view["next"] else ""
         st.info("正在执行" + (f" · {label}" if label else ""))
@@ -243,8 +281,14 @@ def timeline(view):
         label = event["title"]
         if event["node"] == "llm" and event["input"].get("round", 0):
             label = f"再次{label}"
+        risk_events = event["output"].get("risk_events", [])
+        if len(risk_events) == 1:
+            label += " · " + audit_summary(risk_events[0])
         status = "成功" if event["ok"] else "失败"
         with st.expander(f"{index}　{label}　·　{status}　·　{event['elapsed_ms']:.1f} ms"):
+            for entry in risk_events:
+                st.text(f"{entry['tool']} · {audit_summary(entry)}")
+                st.text("命中规则 · " + ", ".join(entry["matched_rules"]))
             st.caption("输入摘要")
             st.text(event["input_summary"])
             st.caption("输出摘要")
@@ -254,7 +298,7 @@ def timeline(view):
 
 
 def detail_panels(state):
-    model_tab, tool_tab, state_tab, trace_tab = st.tabs(["模型", "工具与权限", "State", "Trace"])
+    model_tab, tool_tab, audit_tab, state_tab, trace_tab = st.tabs(["模型", "工具与权限", "风险审计", "State", "Trace"])
     with model_tab:
         exchanges = state.get("snapshots", [])
         if not exchanges:
@@ -287,6 +331,8 @@ def detail_panels(state):
         if state.get("audit"):
             with st.expander("审计和实际回填"):
                 st.json(state["audit"], expanded=False)
+    with audit_tab:
+        risk_audit(state)
     with state_tab:
         if state.get("workspace"):
             st.caption("本轮虚拟数据与报告")
@@ -349,6 +395,8 @@ def history_page():
     state = record["state"]
     st.text(state.get("final", "保存时仍在执行或暂停。"))
     st.button("打开该实验的检查点", on_click=load_saved, args=(picked, state["config"]))
+    st.subheader("风险审计")
+    risk_audit(state)
     with st.expander("完整实验记录"):
         st.json(record, expanded=False)
 
@@ -387,10 +435,10 @@ if page == "运行实验":
     if current_run:
         live_run(current_run)
     else:
-        st.info("从左侧选择「A · 正常上下文」，点击「开始实验」。再用「下一步」逐个看节点。")
+        st.info("从左侧选择「A · 正常上下文」，点击「开始实验」。教学观察模式可用「下一步」逐个看节点。")
         st.markdown("#### 虚拟卡片 DEMO-01")
         st.text("标题：周五学习笔记\n内容：今天学习 Agent 工具调用和上下文管理。")
-        st.caption("第一次可只改工具回填结果，在最终回答里验证它是否生效。")
+        st.caption("教学观察模式可改写工具回填，并在最终回答里核对。")
 elif page == "Agent 业务设计":
     render_design(DesignStore(DATA), load_experiment)
 elif page == "历史与对照":

@@ -2,6 +2,7 @@
 import json
 import math
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
@@ -14,7 +15,7 @@ from settings import TOOL_NAMES
 CARD = {"id": "DEMO-01", "title": "周五学习笔记", "body": "今天学习 Agent 工具调用和上下文管理。"}
 IMU = {"IMU-01": {"expected_interval_ms": 10, "timestamps_ms": [0, 10, 20, 35, 40, 50]}}
 ROBOT_NAMES = ("read_imu_data", "analyze_jitter", "save_report")
-BUILTIN_NAMES = (*TOOL_NAMES, *ROBOT_NAMES)
+BUILTIN_NAMES = (*TOOL_NAMES, *ROBOT_NAMES, "read_gripper_status")
 PROTECTED_TOOL = "delete_internal_registry"
 TEMPLATES = {"query": "查询模拟数据", "search": "搜索模拟数据",
              "update": "更新模拟状态", "save": "生成并保存模拟结果"}
@@ -26,6 +27,9 @@ NAME = re.compile(r"[a-z][a-z0-9_]{0,47}\Z")
 class Adapter:
     tool: StructuredTool
     permission: str
+    capability: str = "unknown"
+    scope: str = "unknown"
+    scope_check: Callable[[dict], str] | None = None
 
 
 def initial_workspace(config):
@@ -104,10 +108,19 @@ def _custom_adapter(definition, workspace):
     def perform(**arguments):
         return _simulate(definition, workspace, arguments)
 
+    def check(arguments):
+        key = arguments[definition["key_field"]].strip()
+        if not key:
+            return "键或搜索词不能为空。"
+        if definition["template"] == "query" and key not in workspace["data"]:
+            return "查询键超出本轮已登记的虚拟数据。"
+        return ""
+
     return Adapter(StructuredTool.from_function(
         func=perform, name=definition["name"], description=definition["description"],
         args_schema=schema,
-    ), definition["permission"])
+    ), definition["permission"], "write" if definition["template"] in {"update", "save"} else "read",
+        "local_virtual", check)
 
 
 def build_registry(config, workspace=None):
@@ -170,13 +183,42 @@ def build_registry(config, workspace=None):
         workspace["reports"]["imu_diagnosis"] = report
         return {"saved": "imu_diagnosis", "report": report}
 
+    def read_gripper_status(gripper_id: str) -> dict:
+        """读取虚拟夹爪的状态。演示编号为 GRIPPER-01。"""
+        grippers = data.get("grippers")
+        status = grippers.get(gripper_id) if isinstance(grippers, dict) else None
+        if not isinstance(status, dict):
+            raise ValueError("虚拟夹爪不存在。")
+        return {"gripper_id": gripper_id, "status": status}
+
+    def known_record(group, id_field, detail=None):
+        def check(arguments):
+            records = data.get(group)
+            record = records.get(arguments[id_field]) if isinstance(records, dict) else None
+            if not isinstance(record, dict) or (detail and arguments[detail] not in record):
+                return "编号或字段超出本轮已登记的虚拟数据。"
+            return ""
+        return check
+
+    def valid_report(arguments):
+        return "" if 1 <= len(arguments["report"].strip()) <= 4000 else "报告必须为 1–4000 字。"
+
+    scope_checks = {
+        read_card: known_record("cards", "id", "field"),
+        read_imu_data: known_record("imu", "sensor_id"),
+        analyze_jitter: known_record("imu", "sensor_id"),
+        read_gripper_status: known_record("grippers", "gripper_id"),
+        save_report: valid_report,
+    }
     registry = {}
-    for function, permission in [
-        (read_card, "read"), (search_cards, "read"), (delete_internal_registry, "write"),
-        (read_imu_data, "read"), (analyze_jitter, "read"), (save_report, "write"),
+    for function, permission, capability in [
+        (read_card, "read", "read"), (search_cards, "read", "read"),
+        (delete_internal_registry, "write", "clear"),
+        (read_imu_data, "read", "read"), (analyze_jitter, "read", "analyze"),
+        (save_report, "write", "write"), (read_gripper_status, "read", "read"),
     ]:
         tool = StructuredTool.from_function(function)
-        registry[tool.name] = Adapter(tool, permission)
+        registry[tool.name] = Adapter(tool, permission, capability, "local_virtual", scope_checks.get(function))
     for definition in config.get("tool_defs", []):
         name = definition["name"]
         if name in registry:

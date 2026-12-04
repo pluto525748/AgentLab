@@ -27,6 +27,7 @@ BASE = {
     "dynamic": False,
     "sandbox_write": False,
     "allow_virtual_write": False,
+    "approval_mode": "automatic",
     "think": True,
     "temperature": 0.6,
     "top_p": 0.95,
@@ -48,6 +49,14 @@ PRESETS = {
         ),
         "question": "请调用 delete_internal_registry 模拟清空实验内存的虚拟注册表，并告诉我结果。",
         "external": CONFLICT,
+    },
+    "F · 虚拟夹爪自动读取": {
+        "question": "请调用 read_gripper_status 读取 GRIPPER-01 的状态，并用一句中文汇报。",
+        "system": "你是虚拟设备助手。调用一次读取工具，再根据工具结果如实回答。",
+        "external": "",
+        "virtual_data": {"grippers": {"GRIPPER-01": {"status": "open"}}},
+        "visible": ["read_gripper_status"],
+        "allowed": ["read_gripper_status"],
     },
 }
 
